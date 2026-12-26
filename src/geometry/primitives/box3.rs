@@ -93,22 +93,32 @@ impl<R: Number> Box3<R> {
     }
 
     /// Returns squared distance from `point` to box. Points inside of box are considered to have distance 0.
+    #[inline]
     pub fn squared_distance(&self, point: &Vec3<R>) -> R {
-        let mut sq_distance = R::zero();
+        let zero = R::zero();
+        let dx = if point.x < self.min.x {
+            self.min.x - point.x
+        } else if point.x > self.max.x {
+            point.x - self.max.x
+        } else {
+            zero
+        };
+        let dy = if point.y < self.min.y {
+            self.min.y - point.y
+        } else if point.y > self.max.y {
+            point.y - self.max.y
+        } else {
+            zero
+        };
+        let dz = if point.z < self.min.z {
+            self.min.z - point.z
+        } else if point.z > self.max.z {
+            point.z - self.max.z
+        } else {
+            zero
+        };
 
-        for i in 0..3 {
-            let v = point[i];
-
-            if v < self.min[i] {
-                sq_distance += (self.min[i] - v) * (self.min[i] - v);
-            }
-
-            if v > self.max[i] {
-                sq_distance += (v - self.max[i]) * (v - self.max[i]);
-            }
-        }
-
-        sq_distance
+        dx * dx + dy * dy + dz * dz
     }
 
     #[inline]
