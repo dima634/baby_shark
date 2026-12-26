@@ -44,7 +44,7 @@ impl<TObject: HasBBox3> Grid<TObject> {
         );
 
         let mut grid = Self {
-            cells: HashMap::new(),
+            cells: HashMap::with_capacity(objects.len()),
             cell_size,
             objects,
         };
@@ -74,12 +74,7 @@ impl<TObject: HasBBox3> Grid<TObject> {
             for j in cells.get_min().y..=cells.get_max().y {
                 for k in cells.get_min().z..=cells.get_max().z {
                     let cell = Cell::new(i, j, k);
-
-                    if let Some(objects) = self.cells.get_mut(&cell) {
-                        objects.push(object_index);
-                    } else {
-                        self.cells.insert(cell, vec![object_index]);
-                    }
+                    self.cells.entry(cell).or_default().push(object_index);
                 }
             }
         }
@@ -89,18 +84,11 @@ impl<TObject: HasBBox3> Grid<TObject> {
     fn point_to_cell(&self, point: &Vec3<TObject::Scalar>) -> Cell {
         let cell_div = point.component_div(&self.cell_size);
         let mut cell = Vec3::new(cell_div.x.as_(), cell_div.y.as_(), cell_div.z.as_());
+        let zero = TObject::Scalar::zero();
 
-        if point.x < TObject::Scalar::zero() {
-            cell.x -= 1;
-        }
-
-        if point.y < TObject::Scalar::zero() {
-            cell.y -= 1;
-        }
-
-        if point.z < TObject::Scalar::zero() {
-            cell.z -= 1;
-        }
+        cell.x -= isize::from(point.x < zero);
+        cell.y -= isize::from(point.y < zero);
+        cell.z -= isize::from(point.z < zero);
 
         cell
     }
@@ -171,43 +159,121 @@ where
         point: &Vec3<TObject::Scalar>,
         max_distance: TObject::Scalar,
     ) -> Option<Vec3<TObject::Scalar>> {
+        if self.cells.is_empty() {
+            return None;
+        }
+
+        let max_distance_sq = max_distance * max_distance;
         let search_sphere = Sphere3::new(*point, max_distance);
         let sphere_bbox = search_sphere.bbox();
 
         // intersected cells
         let cells = self.box_to_cell_range(&sphere_bbox);
         let mut distance_squared = TObject::Scalar::inf();
+        let mut cutoff_sq = max_distance_sq;
         let mut closest_point = Vec3::zeros();
 
-        // Search for closest point
-        for i in cells.get_min().x..=cells.get_max().x {
-            for j in cells.get_min().y..=cells.get_max().y {
-                for k in cells.get_min().z..=cells.get_max().z {
-                    let cell = Cell::new(i, j, k);
-                    let cell_bbox = self.cell_to_box(&cell);
+        let min_cell = *cells.get_min();
+        let max_cell = *cells.get_max();
+        let zero = TObject::Scalar::zero();
+        let sx = self.cell_size.x;
+        let sy = self.cell_size.y;
+        let sz = self.cell_size.z;
 
-                    // Reject cells outside sphere
-                    if !cell_bbox.intersects_sphere3(&search_sphere) {
-                        continue;
+        // Probe the query point's own cell first to tighten `cutoff_sq` immediately.
+        let center_cell = self.point_to_cell(point);
+        let center_in_range = center_cell.x >= min_cell.x
+            && center_cell.x <= max_cell.x
+            && center_cell.y >= min_cell.y
+            && center_cell.y <= max_cell.y
+            && center_cell.z >= min_cell.z
+            && center_cell.z <= max_cell.z
+            && zero <= cutoff_sq;
+        if center_in_range {
+            if let Some(objects_in_cell) = self.cells.get(&center_cell) {
+                for &obj_index in objects_in_cell {
+                    let object = &self.objects[obj_index];
+                    let new_closest = object.closest_point(point);
+                    let new_distance_squared = (new_closest - point).norm_squared();
+
+                    if new_distance_squared < distance_squared {
+                        distance_squared = new_distance_squared;
+                        closest_point = new_closest;
+                        if distance_squared < cutoff_sq {
+                            cutoff_sq = distance_squared;
+                        }
                     }
+                }
+            }
+        }
 
-                    // Reject cells that are farther than already found closest point
-                    if !cell_bbox.contains_point(point)
-                        && cell_bbox.squared_distance(point) > distance_squared
+        // Search for closest point with axis-separable squared-distance pruning
+        for i in min_cell.x..=max_cell.x {
+            let min_x = sx * TObject::Scalar::isize(i);
+            let max_x = sx * TObject::Scalar::isize(i + 1);
+            let dx = if point.x < min_x {
+                min_x - point.x
+            } else if point.x > max_x {
+                point.x - max_x
+            } else {
+                zero
+            };
+            let dx_sq = dx * dx;
+            if !(dx_sq <= cutoff_sq) {
+                continue;
+            }
+
+            for j in min_cell.y..=max_cell.y {
+                let min_y = sy * TObject::Scalar::isize(j);
+                let max_y = sy * TObject::Scalar::isize(j + 1);
+                let dy = if point.y < min_y {
+                    min_y - point.y
+                } else if point.y > max_y {
+                    point.y - max_y
+                } else {
+                    zero
+                };
+                let dxy_sq = dx_sq + dy * dy;
+                if !(dxy_sq <= cutoff_sq) {
+                    continue;
+                }
+
+                for k in min_cell.z..=max_cell.z {
+                    if center_in_range
+                        && i == center_cell.x
+                        && j == center_cell.y
+                        && k == center_cell.z
                     {
                         continue;
                     }
+                    let min_z = sz * TObject::Scalar::isize(k);
+                    let max_z = sz * TObject::Scalar::isize(k + 1);
+                    let dz = if point.z < min_z {
+                        min_z - point.z
+                    } else if point.z > max_z {
+                        point.z - max_z
+                    } else {
+                        zero
+                    };
+                    let cell_dist_sq = dxy_sq + dz * dz;
+                    if !(cell_dist_sq <= cutoff_sq) {
+                        continue;
+                    }
 
+                    let cell = Cell::new(i, j, k);
                     if let Some(objects_in_cell) = self.cells.get(&cell) {
                         // Find closest object in cell
-                        for obj_index in objects_in_cell {
-                            let object = &self.objects[*obj_index];
+                        for &obj_index in objects_in_cell {
+                            let object = &self.objects[obj_index];
                             let new_closest = object.closest_point(point);
                             let new_distance_squared = (new_closest - point).norm_squared();
 
                             if new_distance_squared < distance_squared {
                                 distance_squared = new_distance_squared;
                                 closest_point = new_closest;
+                                if distance_squared < cutoff_sq {
+                                    cutoff_sq = distance_squared;
+                                }
                             }
                         }
                     }
@@ -222,6 +288,7 @@ where
         Some(closest_point)
     }
 
+    #[inline]
     pub fn cell_to_box(&self, cell: &Cell) -> Box3<TObject::Scalar> {
         let min = self.cell_size.component_mul(&Vec3::new(
             TObject::Scalar::isize(cell.x),
@@ -293,5 +360,53 @@ mod tests {
 
         let grid = Grid::from_mesh(&z_0);
         assert!((expected_cell_size - grid.cell_size).norm() < 1e-6);
+    }
+
+    #[test]
+    fn test_grid_closest_point_matches_bruteforce() {
+        let mut tris = Vec::new();
+        for ix in -4..4 {
+            for iy in -4..4 {
+                let x0 = ix as f32 * 0.5;
+                let y0 = iy as f32 * 0.5;
+                let z0 = ((ix * 3 + iy * 5) as f32).sin() * 0.25;
+                let a = Vec3f::new(x0, y0, z0);
+                let b = Vec3f::new(x0 + 0.5, y0, z0 + 0.1);
+                let c = Vec3f::new(x0 + 0.5, y0 + 0.5, z0 - 0.1);
+                let d = Vec3f::new(x0, y0 + 0.5, z0 + 0.05);
+                tris.push(Triangle3::new(a, b, c));
+                tris.push(Triangle3::new(a, c, d));
+            }
+        }
+        let grid = Grid::new(tris.clone());
+
+        let empty: Grid<Triangle3<f32>> = Grid::empty();
+        assert_eq!(empty.closest_point(&Vec3f::zeros(), 10.0), None);
+
+        for qx in [-2.3f32, -0.5, 0.0, 0.73, 1.85] {
+            for qy in [-1.9f32, -0.1, 0.42, 1.6] {
+                for qz in [-0.6f32, 0.0, 0.35] {
+                    let q = Vec3f::new(qx, qy, qz);
+                    let max_d = 1.5f32;
+                    let got = grid.closest_point(&q, max_d);
+                    let mut best_d2 = f32::INFINITY;
+                    let mut best_p = Vec3f::zeros();
+                    for t in &tris {
+                        let cp = t.closest_point(&q);
+                        let d2 = (cp - q).norm_squared();
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_p = cp;
+                        }
+                    }
+                    let got_p = got.expect("point within radius must be found");
+                    let got_d2 = (got_p - q).norm_squared();
+                    assert!(
+                        (got_d2 - best_d2).abs() <= 1e-6,
+                        "mismatch for q={q:?}: got_d2={got_d2}, best_d2={best_d2}, got={got_p:?}, best={best_p:?}"
+                    );
+                }
+            }
+        }
     }
 }
