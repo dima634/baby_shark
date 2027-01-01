@@ -13,9 +13,7 @@ use std::{
 const STL_HEADER_SIZE: usize = 80;
 
 pub struct StlReader {
-    // Buffers for reading
     buf32: [u8; size_of::<u32>()],
-    buf16: [u8; size_of::<u16>()],
 }
 
 ///
@@ -24,7 +22,6 @@ pub struct StlReader {
 impl StlReader {
     pub fn new() -> Self {
         Self {
-            buf16: [0; size_of::<u16>()],
             buf32: [0; size_of::<u32>()],
         }
     }
@@ -33,31 +30,14 @@ impl StlReader {
         &mut self,
         reader: &mut BufReader<TBuffer>,
     ) -> io::Result<Triangle3<f32>> {
-        // Normal
-        self.read_vec3(reader)?;
+        // A binary STL face contains a 12-byte normal, three vertices and a 2-byte attribute.
+        let mut face = [0; 50];
+        reader.read_exact(&mut face)?;
 
-        // Vertices
-        let v1 = self.read_vec3(reader)?;
-        let v2 = self.read_vec3(reader)?;
-        let v3 = self.read_vec3(reader)?;
+        let float = |i: usize| f32::from_le_bytes([face[i], face[i + 1], face[i + 2], face[i + 3]]);
+        let vertex = |i| Vec3f::new(float(i), float(i + 4), float(i + 8));
 
-        // Attribute
-        reader.read_exact(&mut self.buf16)?;
-
-        Ok(Triangle3::new(v1, v2, v3))
-    }
-
-    fn read_vec3<TBuffer: Read>(&mut self, reader: &mut BufReader<TBuffer>) -> io::Result<Vec3f> {
-        reader.read_exact(&mut self.buf32)?;
-        let x = f32::from_le_bytes(self.buf32);
-
-        reader.read_exact(&mut self.buf32)?;
-        let y = f32::from_le_bytes(self.buf32);
-
-        reader.read_exact(&mut self.buf32)?;
-        let z = f32::from_le_bytes(self.buf32);
-
-        Ok(Vec3f::new(x, y, z))
+        Ok(Triangle3::new(vertex(12), vertex(24), vertex(36)))
     }
 }
 
@@ -195,5 +175,39 @@ impl Default for StlWriter {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::polygon_soup::data_structure::PolygonSoup;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_face_across_buffer_boundaries() {
+        let mut bytes = vec![0; STL_HEADER_SIZE];
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend([0xff; 12]); // ignored normal
+        for value in 1..=9 {
+            bytes.extend((value as f32).to_le_bytes());
+        }
+        bytes.extend([1, 2]); // attribute
+
+        let mut reader = StlReader::new();
+        let mut input = BufReader::with_capacity(7, Cursor::new(&bytes));
+        let mesh: PolygonSoup<f32> = reader.read_from_buffer(&mut input).unwrap();
+        assert!(mesh.vertices().copied().eq([
+            Vec3f::new(1., 2., 3.),
+            Vec3f::new(4., 5., 6.),
+            Vec3f::new(7., 8., 9.),
+        ]));
+
+        bytes.pop();
+        let mut input = BufReader::new(Cursor::new(bytes));
+        let err = reader
+            .read_from_buffer::<_, PolygonSoup<f32>>(&mut input)
+            .unwrap_err();
+        assert!(matches!(err, ReadError::IO(e) if e.kind() == ErrorKind::UnexpectedEof));
     }
 }
